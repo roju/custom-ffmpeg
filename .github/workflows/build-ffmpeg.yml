@@ -19,6 +19,10 @@ env:
   # the API it was built against (531.61+ for 12.1), and newer drivers still
   # accept it, so older GPUs and drivers keep working.
   NV_CODEC_HEADERS_TAG: n12.1.14.1
+  # VA-API for QSV on Linux (see the vaapi matrix key). libva is the newest
+  # release, so it loads iHD drivers built against older and current libva.
+  LIBVA_TAG: 2.24.1
+  LIBDRM_TAG: libdrm-2.4.125
 
 jobs:
   # A short VP8 + Opus WebM for the smoke test. The minimal build has no VP8 or
@@ -54,6 +58,9 @@ jobs:
           # steps below (mediafoundation/videotoolbox need no external deps).
           # extra_libs_hw: extra linker libs the hardware deps pull in (libvpl
           # is C++, so it needs libstdc++).
+          # vaapi: static libdrm + libva. On Linux, FFmpeg's QSV encoder hands
+          # Intel's runtime a VA display, and only builds that code with VA-API
+          # (libavcodec/qsv_internal.h); without it h264_qsv never initializes.
           - os: macos-15-intel
             platform: darwin_amd64
             arch: x86_64
@@ -72,6 +79,7 @@ jobs:
             nvcodec: true
             amf: true
             libvpl: true
+            vaapi: true
             extra_libs_hw: "-lstdc++"
             hw_flags: >-
               --enable-ffnvcodec
@@ -79,6 +87,7 @@ jobs:
               --enable-amf
               --enable-encoder=h264_amf
               --enable-libvpl
+              --enable-vaapi
               --enable-encoder=h264_qsv
           - os: ubuntu-24.04-arm
             platform: linux_arm64
@@ -215,6 +224,7 @@ jobs:
             nasm \
             pkg-config \
             cmake \
+            meson \
             git
       
       - name: Install build dependencies (macOS)
@@ -428,6 +438,36 @@ jobs:
           cmake --install build
           cat "$BUILD_PREFIX/lib/pkgconfig/vpl.pc" || true
 
+      # Static, so the binary still needs nothing beyond glibc and libstdc++.
+      # libva finds the vendor's VA driver (iHD for Intel) at run time in the
+      # usual distro folders, or in LIBVA_DRIVERS_PATH.
+      - name: Build libdrm and libva (Linux)
+        if: runner.os == 'Linux' && matrix.vaapi
+        shell: bash
+        run: |
+          BUILD_PREFIX="$(cd .. && pwd)/ffmpeg-build"
+          export PKG_CONFIG_PATH="$BUILD_PREFIX/lib/pkgconfig"
+
+          git clone --depth 1 --branch "$LIBDRM_TAG" https://gitlab.freedesktop.org/mesa/drm.git libdrm-source
+          meson setup libdrm-source/build libdrm-source \
+            --prefix="$BUILD_PREFIX" --libdir=lib \
+            --buildtype=release --default-library=static \
+            -Dintel=disabled -Dradeon=disabled -Damdgpu=disabled \
+            -Dnouveau=disabled -Dvmwgfx=disabled -Domap=disabled \
+            -Dexynos=disabled -Dfreedreno=disabled -Dtegra=disabled \
+            -Dvc4=disabled -Detnaviv=disabled -Dcairo-tests=disabled \
+            -Dman-pages=disabled -Dvalgrind=disabled -Dtests=false
+          ninja -C libdrm-source/build install
+
+          git clone --depth 1 --branch "$LIBVA_TAG" https://github.com/intel/libva.git libva-source
+          meson setup libva-source/build libva-source \
+            --prefix="$BUILD_PREFIX" --libdir=lib \
+            --buildtype=release --default-library=static \
+            -Dwith_x11=no -Dwith_glx=no -Dwith_wayland=no \
+            -Ddriverdir=/usr/lib/x86_64-linux-gnu/dri:/usr/lib64/dri:/usr/lib/dri:/usr/local/lib/dri
+          ninja -C libva-source/build install
+          cat "$BUILD_PREFIX/lib/pkgconfig/libva-drm.pc"
+
       - name: Build libvpl (Windows)
         if: runner.os == 'Windows' && matrix.libvpl
         shell: C:\tools\msys64\usr\bin\bash.exe -leo pipefail {0}
@@ -551,6 +591,43 @@ jobs:
             fi
           done
           exit $status
+
+      # The runners have libraries users' machines may not: the shipped Linux
+      # binaries must need only glibc, zlib and the C++ runtime.
+      - name: Check binaries link only system libraries (Linux)
+        if: runner.os == 'Linux'
+        shell: bash
+        run: |
+          BUILD_PREFIX="$(cd .. && pwd)/ffmpeg-build"
+          status=0
+          for bin in ffmpeg ffprobe; do
+            ldd "$BUILD_PREFIX/bin/$bin"
+            bad=$(ldd "$BUILD_PREFIX/bin/$bin" | awk '{print $1}' \
+              | grep -vxE 'linux-vdso\.so\.1|/lib(64)?/ld-linux-(x86-64|aarch64)\.so\.[12]|lib(c|m|z|pthread|dl)\.so\.[0-9]+|libstdc\+\+\.so\.6|libgcc_s\.so\.1' || true)
+            if [ -n "$bad" ]; then
+              echo "ERROR: $bin links non-system libraries:"
+              echo "$bad"
+              status=1
+            fi
+          done
+          exit $status
+
+      # Without VA-API, QSV device creation fails with "No supported child
+      # device type is enabled" before it looks for a GPU. The runner has no
+      # Intel GPU, so a VA-API error is the expected outcome here.
+      - name: Check QSV has its VA-API child device (Linux)
+        if: runner.os == 'Linux' && matrix.vaapi
+        shell: bash
+        run: |
+          BUILD_PREFIX="$(cd .. && pwd)/ffmpeg-build"
+          "$BUILD_PREFIX/bin/ffmpeg" -hide_banner -hwaccels | tee hwaccels.txt
+          grep -qx vaapi hwaccels.txt
+          out=$("$BUILD_PREFIX/bin/ffmpeg" -hide_banner -init_hw_device qsv=hw -f lavfi -i testsrc=d=0.1 -f null - 2>&1 || true)
+          echo "$out"
+          if echo "$out" | grep -q 'No supported child device type'; then
+            echo "ERROR: QSV was built without its VA-API child device"
+            exit 1
+          fi
 
       - name: Strip binaries (Windows)
         if: runner.os == 'Windows'
