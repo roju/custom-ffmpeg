@@ -460,12 +460,20 @@ jobs:
           ninja -C libdrm-source/build install
 
           git clone --depth 1 --branch "$LIBVA_TAG" https://github.com/intel/libva.git libva-source
+          # libva hard-codes shared_library(); library() honors
+          # --default-library=static.
+          sed -i 's/\bshared_library(/library(/' libva-source/va/meson.build
           meson setup libva-source/build libva-source \
             --prefix="$BUILD_PREFIX" --libdir=lib \
             --buildtype=release --default-library=static \
             -Dwith_x11=no -Dwith_glx=no -Dwith_wayland=no \
             -Ddriverdir=/usr/lib/x86_64-linux-gnu/dri:/usr/lib64/dri:/usr/lib/dri:/usr/local/lib/dri
           ninja -C libva-source/build install
+          ls -l "$BUILD_PREFIX"/lib/libdrm.a "$BUILD_PREFIX"/lib/libva.a "$BUILD_PREFIX"/lib/libva-drm.a
+          if ls "$BUILD_PREFIX"/lib/libva*.so* "$BUILD_PREFIX"/lib/libdrm*.so* 2>/dev/null; then
+            echo "ERROR: shared libva or libdrm installed; ffmpeg would link them"
+            exit 1
+          fi
           cat "$BUILD_PREFIX/lib/pkgconfig/libva-drm.pc"
 
       - name: Build libvpl (Windows)
