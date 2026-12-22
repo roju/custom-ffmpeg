@@ -841,8 +841,125 @@ jobs:
           path: ffmpeg-x264-sources.tar.gz
           retention-days: 90
 
+  # Authenticode-signs the Windows binaries as VODLABS LLC through Azure Artifact
+  # Signing. The recorder unpacks and runs them on the user's PC, where Smart App
+  # Control can block an unsigned program. Signed here rather than in the
+  # recorder's release, so its pinned checksum covers the signed files.
+  #
+  # Only this job can sign: the `release` environment admits main alone, and the
+  # signing login trusts nothing else in this repo. It compiles nothing.
+  sign-windows:
+    needs: build-ffmpeg
+    if: github.event_name == 'workflow_dispatch' && inputs.publish
+    runs-on: windows-latest
+    environment: release
+    permissions:
+      contents: read
+      id-token: write # the Azure login
+    env:
+      AZURE_CLIENT_ID: ${{ vars.AZURE_CLIENT_ID }}
+      AZURE_TENANT_ID: ${{ vars.AZURE_TENANT_ID }}
+      WINDOWS_SIGN_ENDPOINT: ${{ vars.WINDOWS_SIGN_ENDPOINT }}
+      WINDOWS_SIGN_ACCOUNT: ${{ vars.WINDOWS_SIGN_ACCOUNT }}
+      WINDOWS_SIGN_PROFILE: ${{ vars.WINDOWS_SIGN_PROFILE }}
+    steps:
+      - name: Require signing configuration
+        shell: bash
+        run: |
+          for name in AZURE_CLIENT_ID AZURE_TENANT_ID WINDOWS_SIGN_ENDPOINT WINDOWS_SIGN_ACCOUNT WINDOWS_SIGN_PROFILE; do
+            if [ -z "${!name}" ]; then
+              echo "::error::Variable $name is not set; refusing to publish unsigned Windows binaries"
+              exit 1
+            fi
+          done
+
+      - name: Download the Windows builds
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: ffmpeg-windows_*
+          path: artifacts
+
+      # OIDC: the app registration trusts this repo's `release` environment
+      # through a federated credential, so no Azure secret is stored.
+      - name: Sign in to Azure
+        uses: azure/login@a641126d1b8aa4d1fa005f4f92df94a3a4c4c906 # v3.1.0
+        with:
+          client-id: ${{ env.AZURE_CLIENT_ID }}
+          tenant-id: ${{ env.AZURE_TENANT_ID }}
+          allow-no-subscriptions: true
+
+      - name: Fetch jsign
+        shell: bash
+        run: |
+          curl -fsSL -o "$RUNNER_TEMP/jsign.jar" https://github.com/ebourg/jsign/releases/download/7.5/jsign-7.5.jar
+          cd "$RUNNER_TEMP"
+          echo "602a51c3545a6dc4fb99bd2ea7152b26d1345916d0c93ddfbd5936cb735af91c  jsign.jar" | sha256sum -c -
+
+      # The certificates live three days, so every signature is timestamped.
+      - name: Sign
+        shell: bash
+        run: |
+          for platform in windows_amd64 windows_arm64; do
+            tar xzf "artifacts/ffmpeg-$platform/ffmpeg-$platform.tar.gz"
+          done
+          WINDOWS_SIGN_TOKEN="$(az account get-access-token --resource https://codesigning.azure.net --query accessToken -o tsv | tr -d '\r')"
+          export WINDOWS_SIGN_TOKEN
+          java -jar "$(cygpath -m "$RUNNER_TEMP")/jsign.jar" \
+            --storetype TRUSTEDSIGNING \
+            --keystore "$WINDOWS_SIGN_ENDPOINT" \
+            --storepass env:WINDOWS_SIGN_TOKEN \
+            --alias "$WINDOWS_SIGN_ACCOUNT/$WINDOWS_SIGN_PROFILE" \
+            --alg SHA-256 \
+            --tsaurl http://timestamp.acs.microsoft.com \
+            --tsmode RFC3161 \
+            windows_*/ffmpeg.exe windows_*/ffprobe.exe
+
+      # The runner is x64, so only that build can be run here.
+      - name: Verify signatures
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          foreach ($platform in 'windows_amd64', 'windows_arm64') {
+            foreach ($name in 'ffmpeg.exe', 'ffprobe.exe') {
+              $sig = Get-AuthenticodeSignature -LiteralPath (Join-Path $platform $name)
+              Write-Output "$platform\${name}: $($sig.Status), $($sig.SignerCertificate.Subject)"
+              if ($sig.Status -ne 'Valid') { throw "$platform\$name is not validly signed: $($sig.StatusMessage)" }
+              if ($sig.SignerCertificate.Subject -notmatch 'O=VODLABS LLC') { throw "$platform\$name has the wrong signer" }
+              if (-not $sig.TimeStamperCertificate) { throw "$platform\$name has no timestamp" }
+            }
+          }
+          foreach ($name in 'ffmpeg.exe', 'ffprobe.exe') {
+            & (Join-Path windows_amd64 $name) -hide_banner -version | Select-Object -First 1
+            if ($LASTEXITCODE) { throw "signed $name does not run" }
+          }
+
+      - name: Package signed binaries
+        shell: bash
+        run: |
+          for platform in windows_amd64 windows_arm64; do
+            tar czf "artifacts/ffmpeg-$platform/ffmpeg-$platform.tar.gz" \
+              "$platform/ffmpeg.exe" "$platform/ffprobe.exe"
+          done
+
+      # Replaces the unsigned builds, so create-release can only pick up these.
+      - name: Upload signed build (x64)
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: ffmpeg-windows_amd64
+          path: artifacts/ffmpeg-windows_amd64/*
+          overwrite: true
+          retention-days: 90
+
+      - name: Upload signed build (ARM64)
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: ffmpeg-windows_arm64
+          path: artifacts/ffmpeg-windows_arm64/*
+          overwrite: true
+          retention-days: 90
+
   create-release:
-    needs: [build-ffmpeg, package-sources]
+    needs: [build-ffmpeg, sign-windows, package-sources]
     runs-on: ubuntu-latest
     if: github.event_name == 'workflow_dispatch' && inputs.publish
     permissions:
@@ -881,6 +998,8 @@ jobs:
             `ffprobe` (H.264 hardware encoders where the platform supports
             them, libx264 fallback everywhere). Consumed by the recorder's
             `internal/ffmpeg/download.sh`.
+
+            The Windows binaries are signed by VODLABS LLC.
 
             The binaries are GPL-2.0-or-later (`--enable-gpl --enable-libx264`).
             Each `ffmpeg-<platform>-NOTICE.txt` names the exact configure line
