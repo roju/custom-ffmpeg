@@ -31,6 +31,11 @@ tag, set at the top of `.github/workflows/build-ffmpeg.yml` (`FFMPEG_TAG`,
 that names the new revisions. Keep `NV_CODEC_HEADERS_TAG` at the oldest SDK
 FFmpeg accepts: a newer one raises the NVIDIA driver NVENC needs.
 
+The Windows binaries are Authenticode-signed by VODLABS LLC in the
+`sign-windows` job, through Azure Artifact Signing. A published build needs the
+approval of the `release` environment and stops if signing isn't configured; a
+run with **Publish a release** off builds and tests without signing.
+
 ## License
 
 The binaries are **GPL-2.0-or-later**: they're built with `--enable-gpl
